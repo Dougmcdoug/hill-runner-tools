@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 
 from hill_tool.config import AppConfig
 from hill_tool.core.models import Coordinates, Hill, Region
 from hill_tool.features.clag_inversion.analysis import ClagStatus, analyze_hill
 from hill_tool.services.weather import (
+    WeatherFetchError,
     WeatherScenario,
     WeatherService,
     generate_simulated_series,
@@ -63,6 +65,30 @@ def test_parse_open_meteo_location(helvellyn: Hill) -> None:
     assert [lvl.pressure_hpa for lvl in first.pressure_levels] == [950, 925, 850]
 
 
+def test_parse_open_meteo_clamps_nwp_supersaturation_and_bounds(helvellyn: Hill) -> None:
+    """Ensure supersaturated RH (>100%) and minor NWP out-of-range values clamp safely."""
+    payload = _sample_open_meteo_payload()
+    payload["hourly"]["relative_humidity_925hPa"] = [104.0, 108.5]
+    payload["hourly"]["relative_humidity_2m"] = [102.0, -0.5]
+    payload["hourly"]["cloud_cover_low"] = [101.0, -1.0]
+    payload["hourly"]["wind_speed_10m"] = [-0.2, 12.0]
+    payload["hourly"]["wind_direction_10m"] = [365.0, -10.0]
+
+    series = parse_open_meteo_location(helvellyn, payload)
+    first = series.snapshots[0]
+    second = series.snapshots[1]
+
+    rh_925 = next(lvl.relative_humidity_pct for lvl in first.pressure_levels if lvl.pressure_hpa == 925)
+    assert rh_925 == 100.0
+    assert first.relative_humidity_2m_pct == 100.0
+    assert second.relative_humidity_2m_pct == 0.0
+    assert first.cloud_cover_low_pct == 100.0
+    assert second.cloud_cover_low_pct == 0.0
+    assert first.wind_speed_10m_kmh == 0.0
+    assert first.wind_direction_10m_deg == 5.0
+    assert second.wind_direction_10m_deg == 350.0
+
+
 async def test_weather_service_batching_and_caching(helvellyn: Hill, ben_nevis: Hill) -> None:
     """Verify multi-hill batching, single-vs-list Open-Meteo parsing, and cache hits."""
     request_count = 0
@@ -90,7 +116,7 @@ async def test_weather_service_batching_and_caching(helvellyn: Hill, ben_nevis: 
         assert set(second_result.keys()) == {"helvellyn", "ben-nevis"}
         assert request_count == 1
 
-        # Fetching >30 uncached hills splits cleanly across 2 batches.
+        # Fetching >20 uncached hills splits cleanly across 2 batches (20 + 15).
         many_hills = [
             Hill(
                 id=f"hill-{i}",
@@ -103,7 +129,56 @@ async def test_weather_service_batching_and_caching(helvellyn: Hill, ben_nevis: 
         ]
         batch_result = await service.get_forecasts(many_hills, WeatherScenario.LIVE)
         assert len(batch_result) == 35
-        assert request_count == 3  # +2 batches (30 + 5)
+        assert request_count == 3  # +2 batches (20 + 15)
+
+
+async def test_weather_service_uses_literal_commas_and_falls_back_on_400(
+    helvellyn: Hill,
+    ben_nevis: Hill,
+) -> None:
+    """Verify URLs keep literal commas (no %2C) and degrade tiers on HTTP 400."""
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raw_url = str(request.url)
+        seen_urls.append(raw_url)
+        # Ensure commas are never URL-encoded as %2C.
+        assert "%2C" not in raw_url
+        assert "%2c" not in raw_url
+
+        # Simulate Open-Meteo rejecting Tier 1 (950hPa), accepting Tier 2 (925/850hPa).
+        if "temperature_950hPa" in raw_url:
+            return httpx.Response(
+                400,
+                json={"error": True, "reason": "Cannot initialize temperature_950hPa"},
+            )
+        return httpx.Response(200, json=[_sample_open_meteo_payload(), _sample_open_meteo_payload()])
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        service = WeatherService(config=AppConfig(), http_client=client)
+        result = await service.get_forecasts([helvellyn, ben_nevis], WeatherScenario.LIVE)
+        assert set(result.keys()) == {"helvellyn", "ben-nevis"}
+        assert len(seen_urls) == 2
+        assert "temperature_950hPa" in seen_urls[0]
+        assert "temperature_950hPa" not in seen_urls[1]
+        assert "temperature_925hPa" in seen_urls[1]
+
+
+async def test_weather_service_extracts_open_meteo_reason_on_error(helvellyn: Hill) -> None:
+    """Verify WeatherFetchError surfaces Open-Meteo's JSON reason concisely."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"error": True, "reason": "Invalid latitude value"},
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        service = WeatherService(config=AppConfig(), http_client=client)
+        with pytest.raises(WeatherFetchError, match="HTTP 400: Invalid latitude value"):
+            await service.get_forecasts([helvellyn], WeatherScenario.LIVE)
 
 
 def test_simulated_scenarios_produce_expected_uk_conditions(helvellyn: Hill) -> None:

@@ -27,7 +27,7 @@ class AppConfig:
     app_title: str = "Hill Tool — North England & Scotland"
     open_meteo_url: str = "https://api.open-meteo.com/v1/forecast"
     postcodes_io_url: str = "https://api.postcodes.io/postcodes"
-    http_timeout_seconds: float = 12.0
+    http_timeout_seconds: float = 25.0
     weather_cache_ttl_seconds: float = 900.0  # 15 minutes
     default_map_center: tuple[float, float] = (55.35, -3.55)
     default_map_zoom: int = 6

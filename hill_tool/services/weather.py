@@ -8,10 +8,12 @@ UK meteorological scenarios so users can test or demo the app offline.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 
@@ -24,11 +26,14 @@ from hill_tool.core.models import (
     WeatherSnapshot,
 )
 
-# Open-Meteo supports multi-coordinate queries; chunking keeps URL lengths safe.
-_MAX_COORDS_PER_BATCH = 30
+logger = logging.getLogger(__name__)
 
-# Hourly variables requested from Open-Meteo (free tier, no API key required).
-_HOURLY_VARIABLES: tuple[str, ...] = (
+# Open-Meteo supports multi-coordinate queries; modest batch sizes keep URLs
+# short and stay well within free-tier burst rate limits.
+_MAX_COORDS_PER_BATCH = 20
+
+# Minimal surface variables supported across all Open-Meteo forecast models.
+_SURFACE_CORE_VARIABLES: tuple[str, ...] = (
     "temperature_2m",
     "dew_point_2m",
     "relative_humidity_2m",
@@ -38,26 +43,108 @@ _HOURLY_VARIABLES: tuple[str, ...] = (
     "cloud_cover_mid",
     "cloud_cover_high",
     "wind_speed_10m",
-    "wind_speed_80m",
     "wind_direction_10m",
     "precipitation",
-    "precipitation_probability",
-    "visibility",
-    "freezing_level_height",
-    # Pressure-level samples enable genuine upper-air thermal inversion checks.
-    "temperature_950hPa",
-    "temperature_925hPa",
-    "temperature_850hPa",
-    "geopotential_height_950hPa",
-    "geopotential_height_925hPa",
-    "geopotential_height_850hPa",
-    "relative_humidity_925hPa",
-    "relative_humidity_850hPa",
-    "wind_speed_925hPa",
-    "wind_speed_850hPa",
 )
 
+# Extended surface & upper-air variable tiers. If Open-Meteo rejects a richer
+# tier with HTTP 400 (e.g. a variable unavailable on a model), the client
+# automatically degrades to the next tier instead of failing completely.
+_VARIABLE_TIERS: tuple[tuple[str, ...], ...] = (
+    # Tier 1: Full surface + 950 / 925 / 850 hPa pressure levels.
+    _SURFACE_CORE_VARIABLES
+    + (
+        "wind_speed_80m",
+        "precipitation_probability",
+        "visibility",
+        "freezing_level_height",
+        "temperature_950hPa",
+        "temperature_925hPa",
+        "temperature_850hPa",
+        "geopotential_height_950hPa",
+        "geopotential_height_925hPa",
+        "geopotential_height_850hPa",
+        "relative_humidity_925hPa",
+        "relative_humidity_850hPa",
+        "wind_speed_925hPa",
+        "wind_speed_850hPa",
+    ),
+    # Tier 2: Core surface + standard 925 / 850 hPa pressure levels.
+    _SURFACE_CORE_VARIABLES
+    + (
+        "temperature_925hPa",
+        "temperature_850hPa",
+        "geopotential_height_925hPa",
+        "geopotential_height_850hPa",
+        "relative_humidity_925hPa",
+        "relative_humidity_850hPa",
+        "wind_speed_925hPa",
+        "wind_speed_850hPa",
+    ),
+    # Tier 3: Surface-only universal fallback.
+    _SURFACE_CORE_VARIABLES,
+)
+
+# Backwards-compatible alias exposing the primary hourly variable tuple.
+_HOURLY_VARIABLES: tuple[str, ...] = _VARIABLE_TIERS[0]
+
 _PRESSURE_LEVELS: tuple[int, ...] = (950, 925, 850)
+
+
+class WeatherFetchError(RuntimeError):
+    """Human-readable error raised when a live Open-Meteo forecast request fails."""
+
+
+def _build_open_meteo_url(
+    base_url: str,
+    batch: list[Hill],
+    hourly_variables: tuple[str, ...],
+    forecast_days: int,
+) -> str:
+    """Build an Open-Meteo forecast URL preserving literal commas in list params.
+
+    Passing a ``params`` dict directly to ``httpx`` encodes commas as ``%2C``,
+    which Open-Meteo's query parser can reject with HTTP 400. Using
+    ``urlencode(..., safe=",")`` keeps list separators as literal commas.
+
+    Args:
+        base_url: Open-Meteo forecast endpoint URL.
+        batch: Non-empty slice of hills for this request.
+        hourly_variables: Hourly variable names to request.
+        forecast_days: Number of days to forecast.
+
+    Returns:
+        Full query URL string ready for ``client.get(url)``.
+    """
+    query = urlencode(
+        {
+            "latitude": ",".join(f"{h.coords.lat:.4f}" for h in batch),
+            "longitude": ",".join(f"{h.coords.lon:.4f}" for h in batch),
+            "hourly": ",".join(hourly_variables),
+            "forecast_days": str(forecast_days),
+            "timezone": "Europe/London",
+        },
+        safe=",",
+    )
+    return f"{base_url}?{query}"
+
+
+def _extract_error_reason(response: httpx.Response) -> str:
+    """Extract Open-Meteo's JSON ``reason`` message from a failed HTTP response.
+
+    Args:
+        response: Non-2xx ``httpx.Response``.
+
+    Returns:
+        Concise human-readable error description without dumping huge URLs.
+    """
+    try:
+        payload = response.json()
+        if isinstance(payload, dict) and payload.get("reason"):
+            return f"HTTP {response.status_code}: {payload['reason']}"
+    except Exception:
+        pass
+    return f"HTTP {response.status_code} {response.reason_phrase or 'Error'}".strip()
 
 
 class WeatherScenario(str, Enum):
@@ -81,6 +168,12 @@ def _safe_float(values: list[Any] | None, index: int, default: float | None = No
         return float(raw)
     except (TypeError, ValueError):
         return default
+
+
+def _required_float(values: list[Any] | None, index: int, default: float) -> float:
+    """Extract a float at ``index``, preserving legitimate ``0.0`` values."""
+    val = _safe_float(values, index)
+    return default if val is None else val
 
 
 def parse_open_meteo_location(
@@ -134,22 +227,20 @@ def parse_open_meteo_location(
                 model_elevation_m=model_elev,
                 temperature_2m_c=temp_2m,
                 dew_point_2m_c=dew_2m,
-                relative_humidity_2m_pct=_safe_float(
+                relative_humidity_2m_pct=_required_float(
                     hourly.get("relative_humidity_2m"), i, 80.0
-                )
-                or 80.0,
-                pressure_msl_hpa=_safe_float(hourly.get("pressure_msl"), i, 1013.25) or 1013.25,
-                cloud_cover_total_pct=_safe_float(hourly.get("cloud_cover"), i, 50.0) or 0.0,
-                cloud_cover_low_pct=_safe_float(hourly.get("cloud_cover_low"), i, 50.0) or 0.0,
-                cloud_cover_mid_pct=_safe_float(hourly.get("cloud_cover_mid"), i, 0.0) or 0.0,
-                cloud_cover_high_pct=_safe_float(hourly.get("cloud_cover_high"), i, 0.0) or 0.0,
-                wind_speed_10m_kmh=_safe_float(hourly.get("wind_speed_10m"), i, 15.0) or 0.0,
+                ),
+                pressure_msl_hpa=_required_float(hourly.get("pressure_msl"), i, 1013.25),
+                cloud_cover_total_pct=_required_float(hourly.get("cloud_cover"), i, 50.0),
+                cloud_cover_low_pct=_required_float(hourly.get("cloud_cover_low"), i, 50.0),
+                cloud_cover_mid_pct=_required_float(hourly.get("cloud_cover_mid"), i, 0.0),
+                cloud_cover_high_pct=_required_float(hourly.get("cloud_cover_high"), i, 0.0),
+                wind_speed_10m_kmh=_required_float(hourly.get("wind_speed_10m"), i, 15.0),
                 wind_speed_80m_kmh=_safe_float(hourly.get("wind_speed_80m"), i),
-                wind_direction_10m_deg=_safe_float(
+                wind_direction_10m_deg=_required_float(
                     hourly.get("wind_direction_10m"), i, 240.0
-                )
-                or 0.0,
-                precipitation_mm=_safe_float(hourly.get("precipitation"), i, 0.0) or 0.0,
+                ),
+                precipitation_mm=_required_float(hourly.get("precipitation"), i, 0.0),
                 precipitation_prob_pct=_safe_float(hourly.get("precipitation_probability"), i),
                 visibility_m=_safe_float(hourly.get("visibility"), i),
                 freezing_level_m=_safe_float(hourly.get("freezing_level_height"), i),
@@ -426,7 +517,11 @@ class WeatherService:
         hills: list[Hill],
         forecast_days: int,
     ) -> dict[str, ForecastSeries]:
-        """Query Open-Meteo in chunks of up to 30 coordinates concurrently.
+        """Query Open-Meteo sequentially in polite batches with tier fallback.
+
+        Running modest batches sequentially avoids triggering Open-Meteo's
+        free-tier burst limiter while still finishing in ~1–2 seconds for the
+        default UK hills catalog.
 
         Args:
             hills: Uncached hills to request from Open-Meteo.
@@ -434,6 +529,10 @@ class WeatherService:
 
         Returns:
             Mapping of ``hill.id`` to parsed ``ForecastSeries``.
+
+        Raises:
+            WeatherFetchError: If Open-Meteo returns an unrecoverable HTTP or
+                network error.
         """
         batches = [
             hills[i : i + _MAX_COORDS_PER_BATCH]
@@ -444,18 +543,22 @@ class WeatherService:
         client = self._injected_client or httpx.AsyncClient(
             timeout=self.config.http_timeout_seconds
         )
+        merged: dict[str, ForecastSeries] = {}
+        active_tier = 0
+
         try:
-            tasks = [
-                self._fetch_single_batch(client, batch, forecast_days) for batch in batches
-            ]
-            batch_results = await asyncio.gather(*tasks)
+            for batch_idx, batch in enumerate(batches):
+                if batch_idx > 0 and owns_client:
+                    # Brief pause between live batches to stay polite to free-tier limits.
+                    await asyncio.sleep(0.15)
+                part, active_tier = await self._fetch_single_batch(
+                    client, batch, forecast_days, start_tier=active_tier
+                )
+                merged.update(part)
         finally:
             if owns_client:
                 await client.aclose()
 
-        merged: dict[str, ForecastSeries] = {}
-        for part in batch_results:
-            merged.update(part)
         return merged
 
     async def _fetch_single_batch(
@@ -463,31 +566,81 @@ class WeatherService:
         client: httpx.AsyncClient,
         batch: list[Hill],
         forecast_days: int,
-    ) -> dict[str, ForecastSeries]:
-        """Execute one multi-coordinate Open-Meteo HTTP request.
+        start_tier: int = 0,
+    ) -> tuple[dict[str, ForecastSeries], int]:
+        """Execute one multi-coordinate Open-Meteo HTTP request with resilience.
+
+        Automatically retries once on HTTP 429 or transient timeout, and falls
+        back to a simpler hourly variable tier if Open-Meteo responds with HTTP
+        400 on an upper-air variable.
 
         Args:
             client: Active ``httpx.AsyncClient``.
-            batch: Slice of 1..30 hills to query together.
+            batch: Slice of 1..20 hills to query together.
             forecast_days: Number of days to request.
+            start_tier: Index into ``_VARIABLE_TIERS`` to try first.
 
         Returns:
-            Parsed forecasts keyed by ``hill.id``.
-        """
-        params = {
-            "latitude": ",".join(f"{h.coords.lat:.4f}" for h in batch),
-            "longitude": ",".join(f"{h.coords.lon:.4f}" for h in batch),
-            "hourly": ",".join(_HOURLY_VARIABLES),
-            "forecast_days": str(forecast_days),
-            "timezone": "Europe/London",
-        }
-        response = await client.get(self.config.open_meteo_url, params=params)
-        response.raise_for_status()
-        data = response.json()
+            Tuple of ``(parsed_forecasts, used_tier_index)``.
 
-        # Open-Meteo returns a dict for 1 coordinate, or a list of dicts for >1.
-        locations: list[dict[str, Any]] = data if isinstance(data, list) else [data]
-        parsed: dict[str, ForecastSeries] = {}
-        for hill, loc_payload in zip(batch, locations, strict=False):
-            parsed[hill.id] = parse_open_meteo_location(hill, loc_payload)
-        return parsed
+        Raises:
+            WeatherFetchError: If all retries and variable tiers fail.
+        """
+        last_error = "Unknown Open-Meteo error"
+
+        for tier_idx in range(start_tier, len(_VARIABLE_TIERS)):
+            url = _build_open_meteo_url(
+                self.config.open_meteo_url,
+                batch=batch,
+                hourly_variables=_VARIABLE_TIERS[tier_idx],
+                forecast_days=forecast_days,
+            )
+
+            for attempt in range(2):
+                try:
+                    response = await client.get(url)
+                except httpx.TimeoutException as exc:
+                    last_error = f"Request timed out ({exc})"
+                    if attempt == 0:
+                        await asyncio.sleep(0.5)
+                        continue
+                    raise WeatherFetchError(last_error) from exc
+                except httpx.HTTPError as exc:
+                    raise WeatherFetchError(f"Network error: {exc}") from exc
+
+                if response.status_code == 200:
+                    data = response.json()
+                    if isinstance(data, dict) and data.get("error"):
+                        reason = str(data.get("reason") or "API returned error")
+                        last_error = f"Open-Meteo error: {reason}"
+                        break  # Try simpler variable tier if available.
+
+                    # Open-Meteo returns a dict for 1 coordinate, or a list for >1.
+                    locations: list[dict[str, Any]] = data if isinstance(data, list) else [data]
+                    parsed: dict[str, ForecastSeries] = {}
+                    for hill, loc_payload in zip(batch, locations, strict=False):
+                        parsed[hill.id] = parse_open_meteo_location(hill, loc_payload)
+                    return parsed, tier_idx
+
+                reason = _extract_error_reason(response)
+                last_error = reason
+
+                # Retry once on transient rate-limit or 5xx upstream hiccup.
+                if response.status_code in {429, 502, 503, 504} and attempt == 0:
+                    logger.warning("Open-Meteo transient error (%s); retrying once.", reason)
+                    await asyncio.sleep(1.0)
+                    continue
+
+                # On HTTP 400, step down to the next variable tier before giving up.
+                if response.status_code == 400 and tier_idx + 1 < len(_VARIABLE_TIERS):
+                    logger.warning(
+                        "Open-Meteo rejected tier %d (%s); falling back to tier %d.",
+                        tier_idx,
+                        reason,
+                        tier_idx + 1,
+                    )
+                    break
+
+                raise WeatherFetchError(reason)
+
+        raise WeatherFetchError(last_error)

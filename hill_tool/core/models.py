@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 from enum import Enum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class Region(str, Enum):
@@ -92,7 +92,8 @@ class PressureLevelSample(BaseModel):
         pressure_hpa: Pressure level in hectopascals (e.g., 925 or 850).
         altitude_m: Geopotential height above sea level in metres.
         temperature_c: Air temperature at this level in degrees Celsius.
-        relative_humidity_pct: Relative humidity percentage (0-100), if known.
+        relative_humidity_pct: Relative humidity percentage clamped to 0-100
+            (NWP upper-air models can report >100% during ice supersaturation).
         wind_speed_kmh: Wind speed at this level in km/h, if known.
     """
 
@@ -101,6 +102,22 @@ class PressureLevelSample(BaseModel):
     temperature_c: float
     relative_humidity_pct: float | None = Field(default=None, ge=0.0, le=100.0)
     wind_speed_kmh: float | None = Field(default=None, ge=0.0)
+
+    @field_validator("relative_humidity_pct", mode="before")
+    @classmethod
+    def _clamp_rh(cls, value: float | None) -> float | None:
+        """Clamp NWP supersaturated (>100%) or slightly negative humidity to [0, 100]."""
+        if value is None:
+            return None
+        return max(0.0, min(100.0, float(value)))
+
+    @field_validator("wind_speed_kmh", mode="before")
+    @classmethod
+    def _clamp_wind(cls, value: float | None) -> float | None:
+        """Clamp tiny negative floating-point wind artefacts to 0."""
+        if value is None:
+            return None
+        return max(0.0, float(value))
 
 
 class WeatherSnapshot(BaseModel):
@@ -148,6 +165,42 @@ class WeatherSnapshot(BaseModel):
     visibility_m: float | None = Field(default=None, ge=0.0)
     freezing_level_m: float | None = None
     pressure_levels: list[PressureLevelSample] = Field(default_factory=list)
+
+    @field_validator(
+        "relative_humidity_2m_pct",
+        "cloud_cover_total_pct",
+        "cloud_cover_low_pct",
+        "cloud_cover_mid_pct",
+        "cloud_cover_high_pct",
+        "precipitation_prob_pct",
+        mode="before",
+    )
+    @classmethod
+    def _clamp_percentages(cls, value: float | None) -> float | None:
+        """Clamp NWP percentage outputs (including supersaturation >100%) to [0, 100]."""
+        if value is None:
+            return None
+        return max(0.0, min(100.0, float(value)))
+
+    @field_validator(
+        "wind_speed_10m_kmh",
+        "wind_speed_80m_kmh",
+        "precipitation_mm",
+        "visibility_m",
+        mode="before",
+    )
+    @classmethod
+    def _clamp_non_negative(cls, value: float | None) -> float | None:
+        """Clamp tiny negative NWP rounding values to 0."""
+        if value is None:
+            return None
+        return max(0.0, float(value))
+
+    @field_validator("wind_direction_10m_deg", mode="before")
+    @classmethod
+    def _wrap_wind_direction(cls, value: float) -> float:
+        """Normalise wind bearings into [0, 360)."""
+        return float(value) % 360.0
 
 
 class ForecastSeries(BaseModel):

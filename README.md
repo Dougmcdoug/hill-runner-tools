@@ -16,14 +16,27 @@ Cross-references live [Open-Meteo](https://open-meteo.com/) surface and pressure
 
 ## Quick Start
 
-```bash
-# Install dependencies (Python 3.11+)
-pip install -e ".[dev]"
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
 
-# Launch the NiceGUI web app (http://127.0.0.1:8080)
+```powershell
+# 1. Create a virtual environment
+uv venv
+
+# 2. Activate the virtual environment
+# Windows (PowerShell):
+.\.venv\Scripts\Activate.ps1
+# macOS / Linux:
+# source .venv/bin/activate
+
+# 3. Install dependencies from requirements.txt
+uv pip install -r requirements.txt
+# (Or install as an editable package with dev tools from pyproject.toml:)
+# uv pip install -e ".[dev]"
+
+# 4. Launch the NiceGUI web app (http://127.0.0.1:8080)
 python main.py
 
-# Run the test suite
+# 5. Run the test suite
 pytest
 ```
 

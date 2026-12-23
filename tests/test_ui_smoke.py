@@ -21,9 +21,10 @@ async def test_home_and_clag_pages_render_cleanly(monkeypatch) -> None:
     orig_init = WeatherService.__init__
 
     def _offline_init(self, config, cache=None, http_client=None) -> None:
-        failing_transport = httpx.MockTransport(
-            lambda req: httpx.Response(503, json={"error": "offline in test"})
-        )
+        def _raise_offline(req: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("offline in test", request=req)
+
+        failing_transport = httpx.MockTransport(_raise_offline)
         orig_init(
             self,
             config=config,

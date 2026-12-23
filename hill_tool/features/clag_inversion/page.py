@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
 from nicegui import ui
+
+logger = logging.getLogger(__name__)
 
 from hill_tool.core.geo import UK_HUBS, haversine_km, resolve_uk_postcode
 from hill_tool.core.models import Coordinates, ForecastSeries, Hill, HillList, Region
@@ -642,11 +645,12 @@ def render_clag_inversion_page(context: AppContext) -> None:
             )
             _recompute_view()
         except Exception as exc:
-            # Graceful fallback so offline users still get a working experience.
+            # Graceful fallback so offline/rate-limited users still get a working view.
+            logger.warning("Live Open-Meteo fetch failed: %s", exc)
             ui.notify(
-                f"Live Open-Meteo fetch failed ({exc}). Switched to Classic Inversion demo.",
+                f"Live Open-Meteo fetch failed: {exc}. Switched to Classic Inversion demo.",
                 type="warning",
-                timeout=6000,
+                timeout=8000,
             )
             state.scenario = WeatherScenario.CLASSIC_INVERSION
             scenario_select.value = state.scenario.value
