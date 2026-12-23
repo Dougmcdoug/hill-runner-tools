@@ -157,6 +157,72 @@ def test_analyze_hill_broken_marginal(helvellyn: Hill) -> None:
     assert abs(result.cloud_margin_m) <= 20
 
 
+def test_analyze_hill_snowfall_and_saturated_upper_air_forces_clag() -> None:
+    """Cairngorms summit with active snowfall & saturated 925 hPa must classify as CLAG."""
+    from hill_tool.core.models import Coordinates, HillList, Region
+
+    meall = Hill(
+        id="meall-a-bhuachaille",
+        name="Meall a' Bhuachaille",
+        region=Region.CAIRNGORMS,
+        coords=Coordinates(lat=57.1818, lon=-3.6615),
+        elevation_m=810,
+        lists=[HillList.CORBETT],
+    )
+    snap = WeatherSnapshot(
+        timestamp=datetime(2026, 12, 23, 13, 0),
+        model_elevation_m=620.0,
+        temperature_2m_c=0.5,
+        dew_point_2m_c=-1.0,  # LCL alone would look ~808m (marginal/clear!)
+        relative_humidity_2m_pct=90.0,
+        cloud_cover_total_pct=95.0,
+        cloud_cover_low_pct=85.0,
+        cloud_cover_mid_pct=80.0,
+        wind_speed_10m_kmh=28.0,
+        precipitation_mm=0.6,
+        snowfall_cm=0.5,
+        weather_code=71,  # Light snow
+        pressure_levels=[
+            PressureLevelSample(
+                pressure_hpa=950,
+                altitude_m=540.0,
+                temperature_c=0.8,
+                relative_humidity_pct=94.0,
+                cloud_cover_pct=85.0,
+            ),
+            PressureLevelSample(
+                pressure_hpa=925,
+                altitude_m=760.0,
+                temperature_c=-0.8,
+                relative_humidity_pct=104.0,  # Clamped to 100%
+                cloud_cover_pct=95.0,
+            ),
+        ],
+    )
+    result = analyze_hill(meall, snap)
+    assert result.status == ClagStatus.CLAG
+    # Cloud base pulled down to saturated 950 hPa level (~540m), not stuck above summit.
+    assert result.cloud_base_m <= 550
+    assert "snow" in result.explanation.lower()
+    assert result.weather_label == "Light snow"
+
+
+def test_analyze_hill_fog_and_low_visibility_prevents_clear(loughrigg_fell: Hill) -> None:
+    """Low visibility / WMO fog overrides a seemingly generous LCL margin."""
+    snap = WeatherSnapshot(
+        timestamp=datetime(2026, 12, 23, 13, 0),
+        model_elevation_m=150.0,
+        temperature_2m_c=5.0,
+        dew_point_2m_c=2.0,
+        cloud_cover_low_pct=20.0,
+        visibility_m=1200.0,
+        weather_code=45,
+    )
+    result = analyze_hill(loughrigg_fell, snap)
+    assert result.status == ClagStatus.CLAG
+    assert result.weather_label == "Fog"
+
+
 def test_plotly_chart_builders(
     helvellyn: Hill,
     inversion_snapshot: WeatherSnapshot,

@@ -101,12 +101,13 @@ class PressureLevelSample(BaseModel):
     altitude_m: float
     temperature_c: float
     relative_humidity_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    cloud_cover_pct: float | None = Field(default=None, ge=0.0, le=100.0)
     wind_speed_kmh: float | None = Field(default=None, ge=0.0)
 
-    @field_validator("relative_humidity_pct", mode="before")
+    @field_validator("relative_humidity_pct", "cloud_cover_pct", mode="before")
     @classmethod
     def _clamp_rh(cls, value: float | None) -> float | None:
-        """Clamp NWP supersaturated (>100%) or slightly negative humidity to [0, 100]."""
+        """Clamp NWP supersaturated (>100%) or slightly negative percentages to [0, 100]."""
         if value is None:
             return None
         return max(0.0, min(100.0, float(value)))
@@ -161,7 +162,9 @@ class WeatherSnapshot(BaseModel):
     wind_speed_80m_kmh: float | None = Field(default=None, ge=0.0)
     wind_direction_10m_deg: float = Field(default=240.0, ge=0.0, le=360.0)
     precipitation_mm: float = Field(default=0.0, ge=0.0)
+    snowfall_cm: float = Field(default=0.0, ge=0.0)
     precipitation_prob_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    weather_code: int | None = None
     visibility_m: float | None = Field(default=None, ge=0.0)
     freezing_level_m: float | None = None
     pressure_levels: list[PressureLevelSample] = Field(default_factory=list)
@@ -186,6 +189,7 @@ class WeatherSnapshot(BaseModel):
         "wind_speed_10m_kmh",
         "wind_speed_80m_kmh",
         "precipitation_mm",
+        "snowfall_cm",
         "visibility_m",
         mode="before",
     )

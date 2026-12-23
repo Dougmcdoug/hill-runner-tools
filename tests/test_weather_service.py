@@ -142,9 +142,12 @@ async def test_weather_service_uses_literal_commas_and_falls_back_on_400(
     def handler(request: httpx.Request) -> httpx.Response:
         raw_url = str(request.url)
         seen_urls.append(raw_url)
-        # Ensure commas are never URL-encoded as %2C.
+        # Ensure commas are never URL-encoded as %2C and elevation matches coord count.
         assert "%2C" not in raw_url
         assert "%2c" not in raw_url
+        assert "elevation=nan,nan" in raw_url
+        assert "snowfall" in raw_url
+        assert "weather_code" in raw_url
 
         # Simulate Open-Meteo rejecting Tier 1 (950hPa), accepting Tier 2 (925/850hPa).
         if "temperature_950hPa" in raw_url:

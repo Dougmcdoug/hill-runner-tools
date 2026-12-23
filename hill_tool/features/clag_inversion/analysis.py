@@ -107,15 +107,70 @@ class HillClagAssessment(BaseModel):
     freezing_level_m: int | None = None
     inversion: InversionMetrics
     explanation: str
+    weather_label: str = ""
     drive_minutes: int | None = None
 
 
-def estimate_cloud_base_m(snapshot: WeatherSnapshot) -> float:
-    """Estimate cloud base altitude (m ASL) via Espy's LCL approximation.
+# WMO weather codes indicating active fog, snow, or heavy precipitation.
+_WMO_FOG_CODES: frozenset[int] = frozenset({45, 48})
+_WMO_SNOW_CODES: frozenset[int] = frozenset({71, 73, 75, 77, 85, 86})
+_WMO_RAIN_CODES: frozenset[int] = frozenset({53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 99})
 
-    Espy's formula estimates the Lifting Condensation Level above ground as
-    ``125 * (T - Td)`` metres. Adding the weather model's reference grid
-    elevation converts this to altitude above sea level.
+_WMO_LABELS: dict[int, str] = {
+    0: "Clear sky",
+    1: "Mainly clear",
+    2: "Partly cloudy",
+    3: "Overcast",
+    45: "Fog",
+    48: "Freezing fog",
+    51: "Light drizzle",
+    53: "Drizzle",
+    55: "Dense drizzle",
+    56: "Freezing drizzle",
+    57: "Dense freezing drizzle",
+    61: "Light rain",
+    63: "Moderate rain",
+    65: "Heavy rain",
+    66: "Freezing rain",
+    67: "Heavy freezing rain",
+    71: "Light snow",
+    73: "Moderate snow",
+    75: "Heavy snow",
+    77: "Snow grains",
+    80: "Rain showers",
+    81: "Moderate showers",
+    82: "Heavy showers",
+    85: "Light snow showers",
+    86: "Heavy snow showers",
+    95: "Thunderstorm",
+    96: "Thunderstorm w/ hail",
+    99: "Heavy thunderstorm",
+}
+
+
+def describe_weather_code(code: int | None) -> str:
+    """Translate a WMO weather interpretation code into a concise label.
+
+    Args:
+        code: Integer WMO weather code from Open-Meteo, or ``None``.
+
+    Returns:
+        Human-readable condition string (empty string if unknown/absent).
+    """
+    if code is None:
+        return ""
+    return _WMO_LABELS.get(code, f"WMO {code}")
+
+
+def estimate_cloud_base_m(snapshot: WeatherSnapshot) -> float:
+    """Estimate cloud base altitude (m ASL) from LCL and upper-air saturation.
+
+    Combines Espy's Lifting Condensation Level approximation
+    (``model_elevation_m + 125 * (T - Td)``) with direct upper-air saturation
+    checks across pressure levels (950/925/850 hPa). If a pressure level shows
+    saturated air (RH >= 90%) or dense model cloud (>= 65%), the cloud base is
+    pulled down to reflect the actual cloudy layer—preventing high model
+    terrain elevations from artificially hiding low hill cloud.
 
     Args:
         snapshot: Meteorological conditions at the model grid elevation.
@@ -125,7 +180,66 @@ def estimate_cloud_base_m(snapshot: WeatherSnapshot) -> float:
     """
     dew_point_spread = max(0.0, snapshot.temperature_2m_c - snapshot.dew_point_2m_c)
     lcl_agl = _LCL_METRES_PER_DEGREE_C * dew_point_spread
-    return snapshot.model_elevation_m + lcl_agl
+    lcl_asl = snapshot.model_elevation_m + lcl_agl
+
+    # Inspect upper-air pressure levels for direct saturation/cloud presence.
+    lowest_saturated_alt: float | None = None
+    for level in sorted(snapshot.pressure_levels, key=lambda s: s.altitude_m):
+        is_saturated = (
+            level.relative_humidity_pct is not None and level.relative_humidity_pct >= 90.0
+        )
+        is_cloudy = level.cloud_cover_pct is not None and level.cloud_cover_pct >= 65.0
+        if is_saturated or is_cloudy:
+            lowest_saturated_alt = level.altitude_m
+            break
+
+    if lowest_saturated_alt is not None:
+        return min(lcl_asl, lowest_saturated_alt)
+    return lcl_asl
+
+
+def _estimate_summit_rh_and_cloud(
+    hill: Hill,
+    snapshot: WeatherSnapshot,
+) -> tuple[float | None, float | None]:
+    """Interpolate relative humidity and cloud cover at the hill's summit height.
+
+    Args:
+        hill: Target ``Hill`` with summit elevation.
+        snapshot: Forecast snapshot with optional pressure-level samples.
+
+    Returns:
+        Tuple ``(summit_rh_pct, summit_cloud_pct)`` where either element may be
+        ``None`` if pressure-level data is unavailable.
+    """
+    rh_pts: list[tuple[float, float]] = [
+        (snapshot.model_elevation_m, snapshot.relative_humidity_2m_pct)
+    ]
+    cloud_pts: list[tuple[float, float]] = []
+
+    for level in sorted(snapshot.pressure_levels, key=lambda s: s.altitude_m):
+        if level.relative_humidity_pct is not None:
+            rh_pts.append((level.altitude_m, level.relative_humidity_pct))
+        if level.cloud_cover_pct is not None:
+            cloud_pts.append((level.altitude_m, level.cloud_cover_pct))
+
+    rh_pts.sort(key=lambda p: p[0])
+    cloud_pts.sort(key=lambda p: p[0])
+    target_z = float(hill.elevation_m)
+
+    def _interp(points: list[tuple[float, float]]) -> float | None:
+        if not points:
+            return None
+        if len(points) == 1:
+            return points[0][1] if abs(target_z - points[0][0]) <= 250.0 else None
+        if target_z <= points[0][0]:
+            return points[0][1] if (points[0][0] - target_z) <= 250.0 else None
+        for (z1, v1), (z2, v2) in zip(points, points[1:], strict=False):
+            if z1 <= target_z <= z2 and z2 > z1:
+                return v1 + ((target_z - z1) / (z2 - z1)) * (v2 - v1)
+        return points[-1][1] if (target_z - points[-1][0]) <= 250.0 else None
+
+    return _interp(rh_pts) if len(rh_pts) >= 2 else None, _interp(cloud_pts)
 
 
 def detect_thermal_inversion(snapshot: WeatherSnapshot) -> InversionMetrics:
@@ -343,8 +457,12 @@ def _compute_inversion_score(
     # Without meaningful low cloud there is no cloud sea below the summit.
     if snapshot.cloud_cover_low_pct < 35.0:
         return 0
-    # Active frontal rain or dense mid-level overcast kills inversion vistas.
-    if snapshot.precipitation_mm >= 0.4 or snapshot.cloud_cover_mid_pct >= 70.0:
+    # Active frontal rain, snowfall, or dense mid-level overcast kills inversion vistas.
+    if (
+        snapshot.precipitation_mm >= 0.4
+        or snapshot.snowfall_cm >= 0.1
+        or snapshot.cloud_cover_mid_pct >= 70.0
+    ):
         return 0
     # A summit well below the cloud base cannot poke above the cloud deck.
     if hill.elevation_m < cloud_base_m + 50.0:
@@ -440,11 +558,32 @@ def analyze_hill(
     else:
         freezing_m = round(hill.elevation_m + (summit_temp / _STANDARD_LAPSE_RATE_C_PER_M))
 
+    # Inspect direct summit-level cloud, fog, and winter precipitation signals.
+    weather_label = describe_weather_code(snapshot.weather_code)
+    is_snowing = (
+        snapshot.snowfall_cm >= 0.1
+        or snapshot.weather_code in _WMO_SNOW_CODES
+        or (snapshot.precipitation_mm >= 0.2 and summit_temp <= 1.0)
+    )
+    is_foggy = snapshot.weather_code in _WMO_FOG_CODES or (
+        snapshot.visibility_m is not None and snapshot.visibility_m <= 2500.0
+    )
+    is_raining = (
+        snapshot.precipitation_mm >= 0.5 or snapshot.weather_code in _WMO_RAIN_CODES
+    )
+    summit_rh, summit_cloud = _estimate_summit_rh_and_cloud(hill, snapshot)
+    summit_saturated = (summit_rh is not None and summit_rh >= 90.0) or (
+        summit_cloud is not None and summit_cloud >= 70.0
+    )
+
     # Classify hill into one of the four actionable UK visibility bands.
+    # Note: valley fog (`is_foggy`) is expected *below* an inversion summit, so
+    # it does not disqualify a high summit sitting above the inversion lid.
     if (
         inversion_score >= 60
         and hill.elevation_m >= cloud_base_m + 60
         and snapshot.cloud_cover_low_pct >= 40.0
+        and not is_snowing
     ):
         status = ClagStatus.INVERSION
         explanation = (
@@ -454,10 +593,47 @@ def analyze_hill(
         )
         base_view_score = 78.0 + (inversion_score - 60) * 0.55
 
+    elif is_snowing:
+        status = ClagStatus.CLAG
+        snow_desc = (
+            f"{snapshot.snowfall_cm:.1f} cm/h snowfall"
+            if snapshot.snowfall_cm >= 0.1
+            else (weather_label.lower() or "wintry precipitation")
+        )
+        explanation = (
+            f"Clag & snow: {snow_desc} with cloud base near {cloud_base_m}m and summit "
+            f"temp ~{summit_temp:.1f}°C — poor visibility and winter conditions."
+        )
+        base_view_score = 18.0
+
+    elif is_foggy:
+        status = ClagStatus.CLAG
+        vis_note = (
+            f"visibility ~{snapshot.visibility_m / 1000.0:.1f} km"
+            if snapshot.visibility_m is not None
+            else (weather_label.lower() or "hill fog")
+        )
+        explanation = (
+            f"Fog / low visibility ({vis_note}) with cloud base near {cloud_base_m}m — "
+            "expect clag on the hill."
+        )
+        base_view_score = 20.0
+
+    elif summit_saturated and (
+        snapshot.cloud_cover_low_pct >= 45.0 or snapshot.cloud_cover_mid_pct >= 55.0
+    ):
+        status = ClagStatus.CLAG
+        rh_note = f"{summit_rh:.0f}% RH" if summit_rh is not None else "dense cloud"
+        explanation = (
+            f"Likely in clag: upper-air profile indicates saturated cloud ({rh_note}) "
+            f"at {hill.elevation_m}m with cloud base near {cloud_base_m}m."
+        )
+        base_view_score = 24.0
+
     elif (
         snapshot.cloud_cover_low_pct < 25.0
         and snapshot.cloud_cover_mid_pct < 55.0
-        and snapshot.precipitation_mm < 0.5
+        and not is_raining
     ):
         status = ClagStatus.CLEAR
         explanation = (
@@ -466,7 +642,7 @@ def analyze_hill(
         )
         base_view_score = 88.0 - snapshot.cloud_cover_low_pct * 0.3
 
-    elif cloud_margin_m >= 120 and snapshot.precipitation_mm < 1.5:
+    elif cloud_margin_m >= 120 and not is_raining:
         status = ClagStatus.CLEAR
         explanation = (
             f"Summit ({hill.elevation_m}m) sits ~{cloud_margin_m}m below the estimated "
@@ -474,9 +650,7 @@ def analyze_hill(
         )
         base_view_score = 76.0 + min(14.0, cloud_margin_m / 40.0)
 
-    elif cloud_margin_m >= -80 or (
-        snapshot.cloud_cover_low_pct < 58.0 and snapshot.precipitation_mm < 0.8
-    ):
+    elif cloud_margin_m >= -80 or (snapshot.cloud_cover_low_pct < 58.0 and not is_raining):
         status = ClagStatus.BROKEN
         explanation = (
             f"Marginal views: summit ({hill.elevation_m}m) sits close to the "
@@ -487,7 +661,7 @@ def analyze_hill(
 
     else:
         status = ClagStatus.CLAG
-        depth_in_cloud = hill.elevation_m - cloud_base_m
+        depth_in_cloud = max(0, hill.elevation_m - cloud_base_m)
         explanation = (
             f"Likely in clag: summit ({hill.elevation_m}m) sits ~{depth_in_cloud}m "
             f"above the {cloud_base_m}m cloud base with {snapshot.cloud_cover_low_pct:.0f}% "
@@ -495,9 +669,9 @@ def analyze_hill(
         )
         base_view_score = max(8.0, 32.0 - depth_in_cloud / 30.0)
 
-    # Adjust overall view/go score for severe summit winds and rain.
+    # Adjust overall view/go score for severe summit winds, rain, and snowfall.
     wind_penalty = max(0.0, (summit_wind - 35.0) * 0.45)
-    rain_penalty = min(22.0, snapshot.precipitation_mm * 7.0)
+    rain_penalty = min(22.0, snapshot.precipitation_mm * 7.0 + snapshot.snowfall_cm * 12.0)
     view_score = max(0, min(100, round(base_view_score - wind_penalty - rain_penalty)))
 
     drive_mins = estimate_drive_minutes(origin, hill.coords) if origin is not None else None
@@ -518,5 +692,6 @@ def analyze_hill(
         freezing_level_m=freezing_m,
         inversion=inversion,
         explanation=explanation,
+        weather_label=weather_label,
         drive_minutes=drive_mins,
     )

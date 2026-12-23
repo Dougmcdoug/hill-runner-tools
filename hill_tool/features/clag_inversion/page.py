@@ -4,11 +4,48 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from nicegui import ui
 
 logger = logging.getLogger(__name__)
+
+
+def _find_current_hour_index(forecasts: dict[str, ForecastSeries]) -> int:
+    """Find the snapshot index matching the current UK (Europe/London) hour.
+
+    Open-Meteo's ``forecast_days`` arrays start at 00:00 local midnight rather
+    than the current hour, so defaulting to index ``0`` would display midnight
+    hours in the past.
+
+    Args:
+        forecasts: Loaded forecast dictionary keyed by ``hill.id``.
+
+    Returns:
+        Index of the snapshot closest to the current UK local hour (or ``0``).
+    """
+    sample_series = next(iter(forecasts.values()), None)
+    if not sample_series or not sample_series.snapshots:
+        return 0
+
+    try:
+        uk_now = datetime.now(ZoneInfo("Europe/London")).replace(
+            tzinfo=None, minute=0, second=0, microsecond=0
+        )
+    except ZoneInfoNotFoundError:
+        uk_now = datetime.now().replace(minute=0, second=0, microsecond=0)
+
+    # Match exact current hour if present; otherwise pick nearest timestamp.
+    for idx, snap in enumerate(sample_series.snapshots):
+        if snap.timestamp == uk_now:
+            return idx
+
+    return min(
+        range(len(sample_series.snapshots)),
+        key=lambda i: abs((sample_series.snapshots[i].timestamp - uk_now).total_seconds()),
+    )
 
 from hill_tool.core.geo import UK_HUBS, haversine_km, resolve_uk_postcode
 from hill_tool.core.models import Coordinates, ForecastSeries, Hill, HillList, Region
@@ -413,12 +450,22 @@ def render_clag_inversion_page(context: AppContext) -> None:
                     f"{assessment.summit_wind_kmh:.0f} km/h",
                     assessment.summit_wind_dir,
                 )
+                precip_sub = (
+                    f"Snow {snap.snowfall_cm:.1f} cm/h"
+                    if snap.snowfall_cm >= 0.1
+                    else (
+                        f"Rain {snap.precipitation_mm:.1f} mm/h"
+                        if snap.precipitation_mm >= 0.1
+                        else f"Low cloud {snap.cloud_cover_low_pct:.0f}%"
+                    )
+                )
                 _mini_stat(
                     "Freezing Level",
                     f"~{assessment.freezing_level_m}m" if assessment.freezing_level_m else "N/A",
-                    f"Low cloud {snap.cloud_cover_low_pct:.0f}%",
+                    precip_sub,
                 )
-                _mini_stat("Go Score", f"{assessment.view_score}/100", assessment.wind_advisory)
+                go_sub = assessment.weather_label or assessment.wind_advisory
+                _mini_stat("Go Score", f"{assessment.view_score}/100", go_sub)
 
             # Tabs for Vertical Atmospheric Profile vs. 48h Cloud-Base Timeline.
             with ui.tabs().classes("w-full text-xs") as tabs:
@@ -643,6 +690,10 @@ def render_clag_inversion_page(context: AppContext) -> None:
                 scenario=state.scenario,
                 forecast_days=2,
             )
+            # Snap slider to the current UK local hour rather than 00:00 midnight.
+            now_idx = _find_current_hour_index(state.forecasts)
+            state.hour_index = now_idx
+            hour_slider.value = now_idx
             _recompute_view()
         except Exception as exc:
             # Graceful fallback so offline/rate-limited users still get a working view.
@@ -659,16 +710,20 @@ def render_clag_inversion_page(context: AppContext) -> None:
                 scenario=state.scenario,
                 forecast_days=2,
             )
+            now_idx = _find_current_hour_index(state.forecasts)
+            state.hour_index = now_idx
+            hour_slider.value = now_idx
             _recompute_view()
         finally:
             state.is_loading = False
             refresh_btn.props(remove="loading")
 
     def _jump_to_target_hour(tomorrow_hour: int | None) -> None:
-        """Move the forecast slider to 'Now' or a specific clock hour tomorrow."""
+        """Move the forecast slider to 'Now' (current UK hour) or a clock hour tomorrow."""
         if tomorrow_hour is None:
-            state.hour_index = 0
-            hour_slider.value = 0
+            now_idx = _find_current_hour_index(state.forecasts)
+            state.hour_index = now_idx
+            hour_slider.value = now_idx
             _recompute_view()
             return
 

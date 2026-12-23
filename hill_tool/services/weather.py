@@ -45,13 +45,15 @@ _SURFACE_CORE_VARIABLES: tuple[str, ...] = (
     "wind_speed_10m",
     "wind_direction_10m",
     "precipitation",
+    "snowfall",
+    "weather_code",
 )
 
 # Extended surface & upper-air variable tiers. If Open-Meteo rejects a richer
 # tier with HTTP 400 (e.g. a variable unavailable on a model), the client
 # automatically degrades to the next tier instead of failing completely.
 _VARIABLE_TIERS: tuple[tuple[str, ...], ...] = (
-    # Tier 1: Full surface + 950 / 925 / 850 hPa pressure levels.
+    # Tier 1: Full surface + 950 / 925 / 850 hPa pressure levels (temp, RH, cloud, wind).
     _SURFACE_CORE_VARIABLES
     + (
         "wind_speed_80m",
@@ -64,8 +66,12 @@ _VARIABLE_TIERS: tuple[tuple[str, ...], ...] = (
         "geopotential_height_950hPa",
         "geopotential_height_925hPa",
         "geopotential_height_850hPa",
+        "relative_humidity_950hPa",
         "relative_humidity_925hPa",
         "relative_humidity_850hPa",
+        "cloud_cover_950hPa",
+        "cloud_cover_925hPa",
+        "cloud_cover_850hPa",
         "wind_speed_925hPa",
         "wind_speed_850hPa",
     ),
@@ -123,6 +129,10 @@ def _build_open_meteo_url(
             "hourly": ",".join(hourly_variables),
             "forecast_days": str(forecast_days),
             "timezone": "Europe/London",
+            # Disable 90m summit DEM downscaling so model_elevation_m reflects the
+            # native NWP terrain cell rather than artificially anchoring LCL above peaks.
+            # Open-Meteo requires one elevation entry per coordinate in the batch.
+            "elevation": ",".join("nan" for _ in batch),
         },
         safe=",",
     )
@@ -216,11 +226,15 @@ def parse_open_meteo_location(
                         relative_humidity_pct=_safe_float(
                             hourly.get(f"relative_humidity_{hpa}hPa"), i
                         ),
+                        cloud_cover_pct=_safe_float(
+                            hourly.get(f"cloud_cover_{hpa}hPa"), i
+                        ),
                         wind_speed_kmh=_safe_float(hourly.get(f"wind_speed_{hpa}hPa"), i),
                     )
                 )
         levels.sort(key=lambda s: s.altitude_m)
 
+        raw_wmo = _safe_float(hourly.get("weather_code"), i)
         snapshots.append(
             WeatherSnapshot(
                 timestamp=datetime.fromisoformat(iso_ts),
@@ -241,7 +255,9 @@ def parse_open_meteo_location(
                     hourly.get("wind_direction_10m"), i, 240.0
                 ),
                 precipitation_mm=_required_float(hourly.get("precipitation"), i, 0.0),
+                snowfall_cm=_required_float(hourly.get("snowfall"), i, 0.0),
                 precipitation_prob_pct=_safe_float(hourly.get("precipitation_probability"), i),
+                weather_code=int(raw_wmo) if raw_wmo is not None else None,
                 visibility_m=_safe_float(hourly.get("visibility"), i),
                 freezing_level_m=_safe_float(hourly.get("freezing_level_height"), i),
                 pressure_levels=levels,
